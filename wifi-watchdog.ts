@@ -1,28 +1,14 @@
 
-/**
- * @Author: yash-pluto
- * @Project: WiFi Watchdog
- * @Description: Automated Wi-Fi monitoring and recovery for Windows.
- *
- * @Run: tsx wifi-watchdog.ts
- * @Requirements: Node.js, tsx, Windows Administrator privileges.
- */
-
 import { execFileSync } from "node:child_process";
-
 
 const CONFIG = {
   adapterName: "WiFi",
   checkInterval: 10_000,
-  reconnectWait: 10_000,
-  adapterResetDelay: 2_000,
 };
-
 
 const ANSI = {
   reset: "\x1b[0m",
   bold: "\x1b[1m",
-  dim: "\x1b[2m",
   cyan: "\x1b[36m",
   green: "\x1b[32m",
   yellow: "\x1b[33m",
@@ -43,6 +29,23 @@ const LEVEL_COLORS: Record<LogLevel, string> = {
   ERROR: ANSI.red,
 };
 
+type WifiState =
+  | "connected"
+  | "disconnected"
+  | "connecting"
+  | "radio-off"
+  | "adapter-disabled"
+  | "service-stopped"
+  | "adapter-missing"
+  | "driver-error"
+  | "unavailable";
+
+interface AdapterInfo {
+  Status: string;
+  Problem: number;
+  WlanService: string;
+}
+
 function log(level: LogLevel, message: string): void {
   const timestamp = new Date().toLocaleTimeString();
   const color = LEVEL_COLORS[level];
@@ -51,7 +54,6 @@ function log(level: LogLevel, message: string): void {
     `${ANSI.gray}[${timestamp}]${ANSI.reset} ${color}[${level}]${ANSI.reset} ${message}`
   );
 }
-
 
 function banner(): void {
   console.clear();
@@ -77,14 +79,8 @@ ${ANSI.gray}       PRESS CTRL+C TO TERMINATE${ANSI.reset}
 `);
 }
 
-
-let outageStartedAt: number | null = null;
-let driverRestarted = false;
-
 const sleep = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-
 
 function powershell(command: string): string {
   return execFileSync(
@@ -113,58 +109,119 @@ function checkAdmin(): void {
   }
 }
 
-function isConnected(): boolean {
-  const output = execFileSync(
-    "netsh.exe",
-    ["wlan", "show", "interfaces"],
-    { encoding: "utf8", timeout: 10_000 }
-  );
-
-  return /^\s*State\s*:\s*connected\s*$/im.test(output);
-}
-
-
-
-function resetAdapter(): void {
-  log("RECOVERY", "Initiating wireless interface reset...");
-
+function getWifiState(): WifiState {
   const adapter = `'${CONFIG.adapterName.replace(/'/g, "''")}'`;
 
-  powershell(`
-    Disable-NetAdapter -Name ${adapter} -Confirm:$false -ErrorAction Stop;
-    Start-Sleep -Milliseconds ${CONFIG.adapterResetDelay};
-    Enable-NetAdapter -Name ${adapter} -Confirm:$false -ErrorAction Stop;
-  `);
+  try {
+    const raw = powershell(`
+      $service = Get-Service -Name WlanSvc -ErrorAction SilentlyContinue;
 
-  log("RECOVERY", "Wireless interface reinitialized.");
-}
+      $adapter = Get-NetAdapter -Name ${adapter} -ErrorAction SilentlyContinue;
 
-function restartDriver(): void {
-  log("DRIVER", "Escalating recovery: restarting device driver...");
+      if (!$adapter) {
+        @{
+          Status = "Missing";
+          Problem = 0;
+          WlanService = if ($service) { $service.Status.ToString() } else { "Missing" }
+        } | ConvertTo-Json -Compress;
+        exit 0;
+      }
 
-  const adapter = `'${CONFIG.adapterName.replace(/'/g, "''")}'`;
+      $device = Get-PnpDevice -InstanceId $adapter.PnPDeviceID -ErrorAction SilentlyContinue;
 
-  const deviceId = powershell(`
-    (Get-NetAdapter -Name ${adapter} -ErrorAction Stop).PnPDeviceID
-  `);
+      @{
+        Status = $adapter.Status.ToString();
+        Problem = if ($device) { [int]$device.Problem } else { 0 };
+        WlanService = if ($service) { $service.Status.ToString() } else { "Missing" }
+      } | ConvertTo-Json -Compress
+    `);
 
-  if (!deviceId) {
-    throw new Error("Unable to retrieve device identifier.");
-  }
+    const info = JSON.parse(raw) as AdapterInfo;
 
-  execFileSync(
-    "pnputil.exe",
-    ["/restart-device", deviceId],
-    {
-      encoding: "utf8",
-      timeout: 30_000,
-      stdio: "inherit",
+    if (info.Status === "Missing") return "adapter-missing";
+    if (info.Status === "Disabled") return "adapter-disabled";
+    if (info.Problem > 0) return "driver-error";
+    if (info.WlanService !== "Running") return "service-stopped";
+
+    const output = execFileSync(
+      "netsh.exe",
+      ["wlan", "show", "interfaces"],
+      { encoding: "utf8", timeout: 10_000 }
+    );
+
+    const radio = output.match(
+      /Radio status\s*:\s*Hardware\s+(On|Off)\s+Software\s+(On|Off)/i
+    );
+
+    if (
+      radio &&
+      (radio[1].toLowerCase() === "off" ||
+        radio[2].toLowerCase() === "off")
+    ) {
+      return "radio-off";
     }
-  );
 
-  log("DRIVER", "Device driver restart command completed.");
+    if (/^\s*State\s*:\s*connected\s*$/im.test(output)) {
+      return "connected";
+    }
+
+    if (
+      /^\s*State\s*:\s*(connecting|authenticating|associating|discovering|scanning)\s*$/im.test(
+        output
+      )
+    ) {
+      return "connecting";
+    }
+
+    if (/^\s*State\s*:\s*disconnected\s*$/im.test(output)) {
+      return "disconnected";
+    }
+
+    return "unavailable";
+  } catch {
+    return "unavailable";
+  }
 }
 
+function reportState(state: WifiState): void {
+  switch (state) {
+    case "connected":
+      log("ONLINE", "Wireless connection established.");
+      break;
+
+    case "disconnected":
+      log("WARN", "Disconnected from wireless network. Awaiting connection.");
+      break;
+
+    case "connecting":
+      log("SYS", "Wireless connection in progress.");
+      break;
+
+    case "radio-off":
+      log("WARN", "Wi-Fi radio is switched off. Manual activation required.");
+      break;
+
+    case "adapter-disabled":
+      log("WARN", "Wireless adapter is disabled in Windows.");
+      break;
+
+    case "service-stopped":
+      log("ERROR", "WLAN AutoConfig service is not running.");
+      break;
+
+    case "adapter-missing":
+      log("ERROR", `Wireless adapter "${CONFIG.adapterName}" was not found.`);
+      break;
+
+    case "driver-error":
+      log("DRIVER", "Wireless device reports a driver or hardware problem.");
+      break;
+
+    case "unavailable":
+      log("ERROR", "Unable to determine wireless interface state.");
+      break;
+  }
+}
 
 async function watchdog(): Promise<void> {
   if (process.platform !== "win32") {
@@ -175,45 +232,21 @@ async function watchdog(): Promise<void> {
   banner();
 
   log("SYS", "Watchdog process initialized.");
-  log("SYS", "Wireless interface monitoring enabled.");
+  log("SYS", `Monitoring interface: ${CONFIG.adapterName}`);
+  log("SYS", `Polling interval: ${CONFIG.checkInterval / 1000}s`);
+
+  let previousState: WifiState | null = null;
 
   while (true) {
     try {
-      if (isConnected()) {
-        if (outageStartedAt !== null) {
-          const downtime = Math.round(
-            (Date.now() - outageStartedAt) / 1000
-          );
+      const state = getWifiState();
 
-          log("ONLINE", `Connection restored | Downtime: ${downtime}s`);
-        } else {
-          log("ONLINE", "WLAN connection verified | Monitoring...");
-        }
-
-        outageStartedAt = null;
-        driverRestarted = false;
-
-      } else {
-        const now = Date.now();
-
-        log("WARN", "Wireless connection lost | Recovery required.");
-
-        if (outageStartedAt === null) {
-          outageStartedAt = now;
-          resetAdapter();
-
-        } else if (
-          now - outageStartedAt >= CONFIG.reconnectWait &&
-          !driverRestarted
-        ) {
-          restartDriver();
-          driverRestarted = true;
-
-        } else if (driverRestarted) {
-          log("WARN", "Driver restarted | Awaiting connection...");
-        }
+      if (state !== previousState) {
+        reportState(state);
+        previousState = state;
+      } else if (state === "connected") {
+        log("ONLINE", "WLAN connection verified | Monitoring...");
       }
-
     } catch (error: unknown) {
       log(
         "ERROR",
@@ -225,12 +258,11 @@ async function watchdog(): Promise<void> {
   }
 }
 
+watchdog().catch((error: unknown) => {
+  log(
+    "ERROR",
+    `Watchdog terminated | ${error instanceof Error ? error.message : String(error)}`
+  );
 
-  watchdog().catch((error: unknown) => {
-    log(
-      "ERROR",
-      `Watchdog terminated | ${error instanceof Error ? error.message : String(error)}`
-    );
-
-    process.exit(1);
-  });
+  process.exit(1);
+});
